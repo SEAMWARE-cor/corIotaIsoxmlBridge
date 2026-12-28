@@ -35,6 +35,12 @@
 
 #define DEPTH_MAX  32
 
+//
+// NAMES_MAX - the attributes and tags of children one element has at the most. ISOXML's have a letter or three: a few tens. Each
+// new one is looked for among those there are: with no limit, 1 MB of them is seconds of CPU
+//
+#define NAMES_MAX  256
+
 
 
 // -----------------------------------------------------------------------------
@@ -158,6 +164,7 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
 {
   CorNode*    elemV[DEPTH_MAX];
   const char* nameV[DEPTH_MAX];
+  int         namesV[DEPTH_MAX];                      // how many names an open element has
   int         depth = 0;
   CorNode*    rootP = NULL;
   char*       p     = text;
@@ -314,6 +321,8 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
       return NULL;
     }
 
+    int names = 0;
+
     while (closed == false)
     {
       while (isSpace(*p))
@@ -390,6 +399,12 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
         return NULL;
       }
 
+      if (++names > NAMES_MAX)
+      {
+        snprintf(why, whyLen, "element %s has more than %d attributes", name, NAMES_MAX);
+        return NULL;
+      }
+
       CorNode* attributeP = corTreeString(kaP, aName, value);
 
       if (attributeP == NULL)
@@ -419,14 +434,21 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
         return NULL;
       }
 
+      if ((arrayP->value.head == NULL) && (++namesV[depth - 1] > NAMES_MAX))
+      {
+        snprintf(why, whyLen, "element %s has more than %d attributes and kinds of children", nameV[depth - 1], NAMES_MAX);
+        return NULL;
+      }
+
       corTreeChildAdd(arrayP, elementP);
     }
 
     if (selfClosing == false)
     {
-      elemV[depth] = elementP;
-      nameV[depth] = name;
-      depth       += 1;
+      elemV[depth]  = elementP;
+      nameV[depth]  = name;
+      namesV[depth] = names;
+      depth        += 1;
     }
   }
 

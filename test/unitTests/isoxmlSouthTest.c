@@ -79,6 +79,10 @@ COR_TEST(theAnswersAreIotagentIsoxmls)
   answers("<ISO11783_TaskData>", 400, "{\"name\":\"PARSE_ERROR\",\"message\":\"There was a syntax error in the ISOXML request: element ISO11783_TaskData does not end\"}");
   answers(NULL, 400, "{\"name\":\"PARSE_ERROR\",\"message\":\"There was a syntax error in the ISOXML request: no root element\"}");
 
+  // a child element A is no id
+  answers("<ISO11783_TaskData><TSK><A/></TSK><CTR><A B='1'/></CTR></ISO11783_TaskData>", 400,
+          "{\"name\":\"MANDATORY_PARAMS_NOT_FOUND\",\"message\":\"Some of the mandatory params weren't found in the request: [\\\"Id for Entity: tsk\\\",\\\"Id for Entity: ctr\\\"]\"}");
+
   const char* good = "<ISO11783_TaskData/>";
 
   COR_CHECK_INT(testBrokerHttp("POST", "/iot/isoxml", NULL, NULL, good), 200);
