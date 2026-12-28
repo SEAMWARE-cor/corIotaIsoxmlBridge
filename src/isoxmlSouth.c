@@ -75,7 +75,7 @@ typedef struct Endpoint
 typedef struct Send
 {
   char*         xml;
-  char          what[160];                            // for the log: <tag> <id>
+  char          what[200];                            // for the log: <tag> <id>
   struct Send*  next;
 } Send;
 
@@ -195,9 +195,14 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
 
   if (text != NULL)
   {
-    memcpy(text, reqP->body, reqP->bodyLen);
+    if (reqP->bodyLen > 0)
+      memcpy(text, reqP->body, reqP->bodyLen);
     text[reqP->bodyLen] = 0;
-    rootP = isoxmlParse(&ka, text, why, sizeof(why));
+
+    if ((int) strlen(text) == (int) reqP->bodyLen)
+      rootP = isoxmlParse(&ka, text, why, sizeof(why));
+    else
+      snprintf(why, sizeof(why), "a NUL in the text");
   }
   else
     snprintf(why, sizeof(why), "out of memory");
@@ -215,7 +220,7 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
     snprintf(message, sizeof(message), "There was a syntax error in the ISOXML request: %s", why);
     corAllocBufferReset(&ka, false);
     COR_W("iotaisoxml: task data refused - %s", why);
-    return error(bodyP, 400, "PARSE_ERROR", message);
+    return (strcmp(why, "out of memory") == 0) ? error(bodyP, 500, "INTERNAL_ERROR", why) : error(bodyP, 400, "PARSE_ERROR", message);
   }
 
   //
@@ -270,6 +275,7 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
   int   failed       = 0;
   char  lastError[600];
   bool  full         = false;
+  bool  lost         = false;                         // no memory for a record
 
   for (CorNode* arrayP = rootP->value.head; arrayP != NULL; arrayP = arrayP->next)
   {
@@ -306,32 +312,40 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
       }
 
       CorNode* recordP = corTreeClone(&ka, elementP);
+      CorNode* idP     = corTreeString(&ka, "@deviceId", id);
+      CorNode* tagP    = corTreeString(&ka, "@element", arrayP->name);
+      char*    json    = NULL;
 
-      if (recordP == NULL)
-        continue;
-
-      recordP->name = NULL;
-      corTreeChildAdd(recordP, corTreeString(&ka, "@deviceId", id));
-      corTreeChildAdd(recordP, corTreeString(&ka, "@element", arrayP->name));
-
-      int   size = corJsonFastRenderSize(recordP);
-      char* json = malloc(size + 1);
-
-      if (json != NULL)
+      if ((recordP != NULL) && (idP != NULL) && (tagP != NULL))
       {
-        corJsonFastRender(recordP, json);
-
-        int r = brokerP->sampleIn("iotaisoxml", endpoint, json, 0);
-
-        COR_V("iotaisoxml: record on %s (%d): %s", endpoint, r, json);
-        free(json);
+        recordP->name = NULL;
+        corTreeChildAdd(recordP, idP);
+        corTreeChildAdd(recordP, tagP);
+        json = malloc(corJsonFastRenderSize(recordP) + 1);
       }
+
+      if (json == NULL)
+      {
+        COR_E("iotaisoxml: %s %s lost - out of memory", arrayP->name, id);
+        lost = true;
+        continue;
+      }
+
+      corJsonFastRender(recordP, json);
+
+      int r = brokerP->sampleIn("iotaisoxml", endpoint, json, 0);
+
+      COR_V("iotaisoxml: record on %s (%d): %s", endpoint, r, json);
+      free(json);
     }
   }
 
   errors[errorsLen++] = ']';
   errors[errorsLen]   = 0;
   corAllocBufferReset(&ka, false);
+
+  if (lost == true)
+    return error(bodyP, 500, "INTERNAL_ERROR", "out of memory");
 
   if (failed == 0)
   {
@@ -443,6 +457,7 @@ static int micsOpen(CorNode* micsP)
   stopping = false;
   if (pthread_create(&sender, NULL, senderThread, NULL) != 0)
   {
+    COR_E("iotaisoxml: no thread for the MICS");
     micsTargetRelease(&mics);
     return BRIDGE_ERR;
   }
@@ -652,7 +667,7 @@ int isoxmlPublish(const char* endpoint, const char* json)
   int      size = 0;
   char     tag[64];
   char     id[128] = "";
-  char     why[256];
+  char     why[256] = "out of memory";
 
   if (copy == NULL)
     return BRIDGE_ERR;
@@ -663,31 +678,42 @@ int isoxmlPublish(const char* endpoint, const char* json)
   CorNode* fragmentP = corJsonParse(&cj, copy);
   CorNode* elementP  = corTreeObject(&ka, NULL);
 
-  if ((fragmentP == NULL) || (fragmentP->type != CorObject) || (elementP == NULL))
+  if (elementP == NULL)
+    r = BRIDGE_ERR;
+  else if ((fragmentP == NULL) || (fragmentP->type != CorObject))
     r = BRIDGE_BAD_INPUT;
   else
   {
-    CorNode* idP      = corTreeLookup(fragmentP, "@deviceId");
+    CorNode* idP         = corTreeLookup(fragmentP, "@deviceId");
     CorNode* elementTagP = corTreeLookup(fragmentP, "@element");
+    CorNode* aP          = NULL;
+    bool     cut         = false;                     // a tag or an id longer than what is kept of it: another element's
 
     if (strcmp(endpoint, "*") != 0)
       snprintf(tag, sizeof(tag), "%s", endpoint);
     else if ((elementTagP != NULL) && (elementTagP->type == CorString))
-      snprintf(tag, sizeof(tag), "%s", elementTagP->value.s);
+      cut = (snprintf(tag, sizeof(tag), "%s", elementTagP->value.s) >= (int) sizeof(tag));
     else
       tag[0] = 0;
 
-    if ((idP != NULL) && (idP->type == CorString))
-      snprintf(id, sizeof(id), "%s", idP->value.s);
+    if ((idP != NULL) && (idP->type == CorString) && (snprintf(id, sizeof(id), "%s", idP->value.s) >= (int) sizeof(id)))
+      cut = true;
 
-    if ((tag[0] == 0) || (id[0] == 0))
+    if (cut == true)
+    {
+      COR_W("iotaisoxml: a write on '%s' refused - an element's tag has %d characters at the most, its id %d", endpoint, (int) sizeof(tag) - 1, (int) sizeof(id) - 1);
+      r = BRIDGE_BAD_INPUT;
+    }
+    else if ((tag[0] == 0) || (id[0] == 0))
     {
       COR_W("iotaisoxml: a write on '%s' refused - which element: the entity's id template has no %s", endpoint, (id[0] == 0) ? "{@deviceId}" : "{@element}");
       r = BRIDGE_BAD_INPUT;
     }
+    else if ((aP = corTreeString(&ka, "A", id)) == NULL)
+      r = BRIDGE_ERR;
     else
     {
-      corTreeChildAdd(elementP, corTreeString(&ka, "A", id));
+      corTreeChildAdd(elementP, aP);
 
       for (CorNode* memberP = fragmentP->value.head; memberP != NULL; )
       {
@@ -706,8 +732,8 @@ int isoxmlPublish(const char* endpoint, const char* json)
           (isoxmlRender(tag, elementP, &xml, &len, &size, why, sizeof(why)) == false) ||
           (isoxmlAppend(&xml, &len, &size, tail, strlen(tail)) == false))
       {
-        COR_W("iotaisoxml: a write of %s %s refused - %s", tag, id, (xml != NULL) ? why : "out of memory");
-        r = BRIDGE_BAD_INPUT;
+        COR_W("iotaisoxml: a write of %s %s refused - %s", tag, id, why);
+        r = (strcmp(why, "out of memory") == 0) ? BRIDGE_ERR : BRIDGE_BAD_INPUT;
       }
     }
   }
@@ -720,7 +746,10 @@ int isoxmlPublish(const char* endpoint, const char* json)
 
     if ((sP == NULL) || (sends >= SENDS_MAX))
     {
-      COR_W("iotaisoxml: a write of %s %s refused - %d writes wait for the MICS", tag, id, SENDS_MAX);
+      if (sP == NULL)
+        COR_W("iotaisoxml: a write of %s %s refused - out of memory", tag, id);
+      else
+        COR_W("iotaisoxml: a write of %s %s refused - %d writes wait for the MICS", tag, id, SENDS_MAX);
       free(sP);
       r = BRIDGE_ERR;
     }

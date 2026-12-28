@@ -35,8 +35,8 @@ or `*` for every element no DataChannel of its tag has.
   `[{"name", "message"}]`. An element without its id - `400 MANDATORY_PARAMS_NOT_FOUND`, nothing taken; XML
   that is not task data - `400 PARSE_ERROR`; a Content-Type that is not XML - `400 UNSUPPORTED_TYPE`. A body
   over 1 MB 413, a method other than POST 405, another path 404.
-- The XML taken: the declaration, comments, a DOCTYPE without an internal subset, CDATA (skipped), the five
-  named entities and character references. Text inside elements is skipped - ISOXML has none.
+- The XML taken: a byte order mark, the declaration, comments, a DOCTYPE without an internal subset, CDATA
+  (skipped), the five named entities and references to the characters XML has. Text inside elements is skipped - ISOXML has none.
 
 ## Task data out - write-back to the MICS
 
@@ -50,7 +50,8 @@ configured, a client's write to a mapped attribute is task data POSTed to `mics.
   `{@element}`); its id (`A`) the fragment's `@deviceId` (an id template with `{@deviceId}`); its attributes
   and child elements the columns written. A number is its text, a boolean 1 or 0, an array of objects - or
   one object - child elements.
-- Refused, nothing stored: a value that is neither (null, an array of strings), no tag or no id - 400; no
+- Refused, nothing stored: a value that is neither (null, an array of strings), a control character (XML has
+  none), no tag or no id, or one longer than 63 and 127 characters - 400; no
   `mics` configured - 422; 256 writes waiting for the MICS - 503.
 - The write is queued and the client answered at once; a thread of the plugin's POSTs the task data, one at a
   time. A MICS that refuses it, or is not reached, is logged: the write was stored.
@@ -97,8 +98,16 @@ The provisioning API (a DataChannel comes from the configuration file), iotagent
 (its Smart Data Models mapping - here the DataChannel's), the `send` command, the binary TimeLog files
 (`TLG*.BIN`) a TASKDATA refers to, ISOXML zipped, MQTT.
 
-## Build and test
+## Testing
 
-    make && make test          # libssl-dev; the tests run python3 and curl
+    make                 # libssl-dev
+    make unit            # the unit tests: no broker, no MICS - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin; python3 and curl
+    make coverage        # both, and the lines of each source file that they ran
 
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side, which hands it the task data as well. XML is checked against XML 1.0 - and cut anywhere; the MICS is
+a server of the test's own, over TLS with a certificate the test makes. In the functional tests
 `test/funcTests/micsMock.py` plays the MICS: the task data POSTed to it logged, one refused.

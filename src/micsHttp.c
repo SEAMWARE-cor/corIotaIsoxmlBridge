@@ -18,12 +18,12 @@
 //
 // HTTP/1.1 to the MICS - see header.
 //
-#include <errno.h>                                    // errno, EAGAIN, EINTR
+#include <errno.h>                                    // errno
 #include <netdb.h>                                    // getaddrinfo
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // snprintf, sscanf
 #include <stdlib.h>                                   // malloc, realloc, free, strtol
-#include <string.h>                                   // strlen, strncasecmp, memcpy, memmove
+#include <string.h>                                   // strlen, strcasestr, memcpy, memmove
 #include <strings.h>                                  // strncasecmp
 #include <sys/socket.h>                               // socket, connect, setsockopt
 #include <sys/time.h>                                 // struct timeval
@@ -116,12 +116,14 @@ const char* micsTargetInit(MicsTarget* tP, const char* url, const char* authoriz
 
   if (*rest == ':')
   {
-    tP->port = atoi(&rest[1]);
-    if ((tP->port <= 0) || (tP->port > 65535))
+    char* endP;
+    long  port = strtol(&rest[1], &endP, 10);
+
+    if ((port <= 0) || (port > 65535) || ((*endP != 0) && (*endP != '/')))
       return "mics.url has a port that is no TCP port";
 
-    while ((*rest != 0) && (*rest != '/'))
-      rest++;
+    tP->port = (int) port;
+    rest     = endP;
   }
 
   //
@@ -301,38 +303,17 @@ static bool connOpen(MicsTarget* tP, Conn* cP, int timeoutMs)
 
 // -----------------------------------------------------------------------------
 //
-// connRead - >0 bytes read, 0 closed, -1 failed, -2 timed out (nothing read)
+// connRead - >0 bytes read, 0 closed, -1 failed or timed out
 //
 static int connRead(Conn* cP, char* buf, int size)
 {
   if (cP->ssl == NULL)
-  {
-    ssize_t n = recv(cP->fd, buf, size, 0);
-
-    if (n >= 0)
-      return (int) n;
-
-    return ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) ? -2 : -1;
-  }
+    return (int) recv(cP->fd, buf, size, 0);
 
   int n = SSL_read(cP->ssl, buf, size);
 
-  if (n > 0)
-    return n;
-
-  int e = SSL_get_error(cP->ssl, n);
-
-  if (e == SSL_ERROR_ZERO_RETURN)
-    return 0;
-
-  if ((e == SSL_ERROR_WANT_READ) || ((e == SSL_ERROR_SYSCALL) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))))
-  {
-    ERR_clear_error();
-    return -2;
-  }
-
   ERR_clear_error();
-  return (n == 0) ? 0 : -1;
+  return n;
 }
 
 
@@ -364,9 +345,9 @@ static bool connWrite(Conn* cP, const char* buf, int len)
 
 // -----------------------------------------------------------------------------
 //
-// readerFill - more into the buffer; as connRead. stopP: a timeout is retried until it is set
+// readerFill - more into the buffer; as connRead
 //
-static int readerFill(Reader* rP, volatile bool* stopP)
+static int readerFill(Reader* rP)
 {
   if (rP->pos > 0)
   {
@@ -378,18 +359,12 @@ static int readerFill(Reader* rP, volatile bool* stopP)
   if (rP->len >= (int) sizeof(rP->buf))
     return -1;                                        // a line longer than the buffer
 
-  for (;;)
-  {
-    int n = connRead(rP->connP, &rP->buf[rP->len], sizeof(rP->buf) - rP->len);
+  int n = connRead(rP->connP, &rP->buf[rP->len], sizeof(rP->buf) - rP->len);
 
-    if (n > 0)
-      rP->len += n;
+  if (n > 0)
+    rP->len += n;
 
-    if ((n == -2) && (stopP != NULL) && (*stopP == false))
-      continue;
-
-    return n;
-  }
+  return n;
 }
 
 
@@ -398,7 +373,7 @@ static int readerFill(Reader* rP, volatile bool* stopP)
 //
 // readLine - one line, without its CRLF; its length, or -1 (closed, failed, too long)
 //
-static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
+static int readLine(Reader* rP, char* line, int size)
 {
   for (;;)
   {
@@ -421,7 +396,7 @@ static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
       return len;
     }
 
-    if (readerFill(rP, stopP) <= 0)
+    if (readerFill(rP) <= 0)
       return -1;
   }
 }
@@ -432,11 +407,11 @@ static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
 //
 // readBytes - up to n bytes of what is buffered, reading when nothing is; how many (0: closed, -1 failed)
 //
-static int readBytes(Reader* rP, char* out, int n, volatile bool* stopP)
+static int readBytes(Reader* rP, char* out, int n)
 {
   if (rP->pos == rP->len)
   {
-    int r = readerFill(rP, stopP);
+    int r = readerFill(rP);
 
     if (r <= 0)
       return r;
@@ -460,6 +435,7 @@ typedef struct Body
 {
   char*  buf;
   int    len;
+  int    size;
   bool   tooBig;
 } Body;
 
@@ -477,16 +453,22 @@ static void bodyAdd(Body* bP, const char* bytes, int n)
     return;
   }
 
-  char* b = realloc(bP->buf, bP->len + n + 1);
-
-  if (b == NULL)
+  if (bP->len + n + 1 > bP->size)
   {
-    bP->tooBig = true;
-    return;
+    int   size = 2 * (bP->len + n + 1);
+    char* b    = realloc(bP->buf, size);
+
+    if (b == NULL)
+    {
+      bP->tooBig = true;
+      return;
+    }
+
+    bP->buf  = b;
+    bP->size = size;
   }
 
-  memcpy(&b[bP->len], bytes, n);
-  bP->buf          = b;
+  memcpy(&bP->buf[bP->len], bytes, n);
   bP->len         += n;
   bP->buf[bP->len] = 0;
 }
@@ -497,7 +479,7 @@ static void bodyAdd(Body* bP, const char* bytes, int n)
 //
 // exchange - the request sent and its response read: the status, the body to bP
 //
-static int exchange(MicsTarget* tP, const char* method, const char* path, const char* body, const char* accept, Body* bP, int timeoutMs, volatile bool* stopP)
+static int exchange(MicsTarget* tP, const char* method, const char* path, const char* body, const char* accept, Body* bP, int timeoutMs)
 {
   Conn conn;
 
@@ -507,15 +489,18 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
     return 0;
 
   int   bodyLen = (body != NULL) ? (int) strlen(body) : 0;
+  char  port[16] = "";                                // said when it is not the scheme's own (RFC 9110, 7.2)
   char  auth[sizeof(tP->authorization) + 32] = "";
   char  head[8192];
 
   if (tP->authorization[0] != 0)
     snprintf(auth, sizeof(auth), "Authorization: %s\r\n", tP->authorization);
+  if (tP->port != ((tP->tls == true) ? 443 : 80))
+    snprintf(port, sizeof(port), ":%d", tP->port);
 
   int   headLen = snprintf(head, sizeof(head),
-                           "%s %s%s HTTP/1.1\r\nHost: %s\r\n%sAccept: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
-                           method, tP->basePath, path, tP->host, auth, accept, (body != NULL) ? "Content-Type: application/xml\r\n" : "", bodyLen);
+                           "%s %s%s HTTP/1.1\r\nHost: %s%s\r\n%sAccept: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                           method, tP->basePath, path, tP->host, port, auth, accept, (body != NULL) ? "Content-Type: application/xml\r\n" : "", bodyLen);
 
   if ((headLen >= (int) sizeof(head)) || (connWrite(&conn, head, headLen) == false) || ((bodyLen > 0) && (connWrite(&conn, body, bodyLen) == false)))
   {
@@ -541,17 +526,17 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
   int  contentLength = -1;
   bool chunked       = false;
 
-  if ((readLine(rP, line, sizeof(line), stopP) < 0) || (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1))
+  if ((readLine(rP, line, sizeof(line)) < 0) || (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1))
   {
     snprintf(error, sizeof(error), "no HTTP response");
     status = 0;
   }
 
-  for (int len; (status != 0) && ((len = readLine(rP, line, sizeof(line), stopP)) > 0); )
+  for (int len; (status != 0) && ((len = readLine(rP, line, sizeof(line))) > 0); )
   {
     if (strncasecmp(line, "Content-Length:", 15) == 0)
       contentLength = atoi(&line[15]);
-    else if ((strncasecmp(line, "Transfer-Encoding:", 18) == 0) && (strstr(&line[18], "chunked") != NULL))
+    else if ((strncasecmp(line, "Transfer-Encoding:", 18) == 0) && (strcasestr(&line[18], "chunked") != NULL))
       chunked = true;
   }
 
@@ -561,10 +546,8 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
   {
     for (;;)
     {
-      if ((stopP != NULL) && (*stopP == true))
-        break;
 
-      if (readLine(rP, line, sizeof(line), stopP) < 0)
+      if (readLine(rP, line, sizeof(line)) < 0)
         break;
 
       long size = strtol(line, NULL, 16);
@@ -574,7 +557,7 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
 
       while (size > 0)
       {
-        int n = readBytes(rP, chunk, (size < (long) sizeof(chunk)) ? (int) size : (int) sizeof(chunk), stopP);
+        int n = readBytes(rP, chunk, (size < (long) sizeof(chunk)) ? (int) size : (int) sizeof(chunk));
 
         if (n <= 0)
           break;
@@ -583,7 +566,7 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
         size -= n;
       }
 
-      if ((size > 0) || (readLine(rP, line, sizeof(line), stopP) < 0))
+      if ((size > 0) || (readLine(rP, line, sizeof(line)) < 0))
         break;
     }
   }
@@ -591,9 +574,9 @@ static int exchange(MicsTarget* tP, const char* method, const char* path, const 
   {
     int left = contentLength;
 
-    while ((left != 0) && ((stopP == NULL) || (*stopP == false)))
+    while (left != 0)
     {
-      int n = readBytes(rP, chunk, ((left > 0) && (left < (int) sizeof(chunk))) ? left : (int) sizeof(chunk), stopP);
+      int n = readBytes(rP, chunk, ((left > 0) && (left < (int) sizeof(chunk))) ? left : (int) sizeof(chunk));
 
       if (n <= 0)
         break;
@@ -624,7 +607,7 @@ int micsRequest(MicsTarget* tP, const char* method, const char* path, const char
   if (bP == NULL)
     return 0;
 
-  int status = exchange(tP, method, path, body, "application/xml, */*", bP, timeoutMs, NULL);
+  int status = exchange(tP, method, path, body, "application/xml, */*", bP, timeoutMs);
 
   if ((bP->tooBig == false) && (bP->buf != NULL))
     *bodyP = bP->buf;
