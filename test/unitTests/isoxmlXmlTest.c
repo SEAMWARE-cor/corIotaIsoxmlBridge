@@ -8,7 +8,8 @@
 //
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, free, rand_r
-#include <string.h>                                   // memcpy, strlen, strcmp, strncmp, strstr
+#include <string.h>                                   // memcpy, strlen, strcmp, strncmp
+#include <time.h>                                     // clock_gettime
 
 #include "corAlloc/corAllocBufferInit.h"              // corAllocBufferInit
 #include "corAlloc/corAllocBufferReset.h"             // corAllocBufferReset
@@ -16,6 +17,7 @@
 #include "corJson/corJsonCreate.h"                    // corJsonCreate
 #include "corJson/corJsonParse.h"                     // corJsonParse
 #include "corJson/corJsonRender.h"                    // corJsonFastRender
+#include "corJson/corJsonRenderSize.h"                // corJsonFastRenderSize
 
 #include "../../src/isoxmlXml.h"                      // isoxml*
 #include "mocks.h"                                    // corTree*Mock, reallocMock
@@ -47,7 +49,10 @@ static const char* parsed(const char* xml)
 
     COR_CHECK_STR(why, "");
     rootP->name = NULL;
-    corJsonFastRender(rootP, &out[at]);
+    if (corJsonFastRenderSize(rootP) < (int) sizeof(out) - at)
+      corJsonFastRender(rootP, &out[at]);
+    else
+      snprintf(&out[at], sizeof(out) - at, "(long)");
   }
   else
     COR_CHECK(why[0] != 0);
@@ -186,6 +191,51 @@ COR_TEST(whatIsNoXml)
       at += snprintf(&xml[at], sizeof(xml) - at, "%s", partV[rand_r(&seed) % (sizeof(partV) / sizeof(partV[0]))]);
     xml[at] = 0;
     parsed(xml);
+  }
+}
+
+
+
+//
+// An element of many names - 256, attributes and tags together, not 257 - and of any number of children of one tag
+//
+COR_TEST(onlySoManyNames)
+{
+  static char xml[1100 * 1000];
+
+  for (int names = 256; names <= 257; names++)
+  {
+    for (int attributes = 0; attributes <= names; attributes += (attributes == 0) ? 100 : names - 100)
+    {
+      int at = snprintf(xml, sizeof(xml), "<R");
+      for (int ix = 0; ix < attributes; ix++)
+        at += snprintf(&xml[at], sizeof(xml) - at, " a%d=''", ix);
+      at += snprintf(&xml[at], sizeof(xml) - at, ">");
+      for (int ix = attributes; ix < names; ix++)
+        at += snprintf(&xml[at], sizeof(xml) - at, "<a%d/><a%d/>", ix, ix);
+      snprintf(&xml[at], sizeof(xml) - at, "</R>");
+      if (names == 256)
+        COR_CHECK(strncmp(parsed(xml), "R:{", 3) == 0);
+      else
+        COR_CHECK_STR(parsed(xml), (attributes == 257) ? "element R has more than 256 attributes" : "element R has more than 256 attributes and kinds of children");
+    }
+  }
+
+  //
+  // What the southbound port takes, all of it names: it took seconds of CPU
+  //
+  for (int kind = 0; kind < 2; kind++)
+  {
+    struct timespec from, to;
+    int             at = snprintf(xml, sizeof(xml), (kind == 0) ? "<R" : "<R>");
+
+    for (int ix = 0; at < 1000 * 1000; ix++)
+      at += snprintf(&xml[at], sizeof(xml) - at, (kind == 0) ? " a%x=''" : "<a%x/>", ix);
+    snprintf(&xml[at], sizeof(xml) - at, (kind == 0) ? "/>" : "</R>");
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &from);
+    parsed(xml);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &to);
+    COR_CHECK(to.tv_sec - from.tv_sec < 2);
   }
 }
 

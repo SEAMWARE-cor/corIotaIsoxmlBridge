@@ -241,7 +241,7 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
 
       elements += 1;
 
-      if ((idP == NULL) || (idP->value.s[0] == 0))
+      if ((idP == NULL) || (idP->type != CorString) || (idP->value.s[0] == 0))      // <CTR><A/></CTR>: a child element A, no id
       {
         char tag[64];
         int  ix = 0;
