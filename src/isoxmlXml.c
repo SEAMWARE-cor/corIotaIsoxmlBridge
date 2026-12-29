@@ -21,8 +21,8 @@
 //
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // snprintf
-#include <stdlib.h>                                   // realloc, strtol
-#include <string.h>                                   // strncmp, strchr, strstr, strlen, memcpy
+#include <stdlib.h>                                   // realloc, strtol, strtod
+#include <string.h>                                   // strncmp, strchr, strcspn, strspn, strstr, strlen, memcpy
 
 #include "corAlloc/CorAlloc.h"                        // CorAlloc
 #include "corTree/CorNode.h"                          // CorNode
@@ -55,6 +55,17 @@ static bool isSpace(char c)
 
 // -----------------------------------------------------------------------------
 //
+// isChar - a character XML can have (XML 1.0, 2.2): no control character but tab, newline and return, no surrogate
+//
+static bool isChar(long cp)
+{
+  return (cp == 0x9) || (cp == 0xA) || (cp == 0xD) || ((cp >= 0x20) && (cp <= 0xD7FF)) || ((cp >= 0xE000) && (cp <= 0xFFFD)) || ((cp >= 0x10000) && (cp <= 0x10FFFF));
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // unescape - an attribute value's references replaced, in place; false: one that is not known
 //
 static bool unescape(char* s)
@@ -69,12 +80,11 @@ static bool unescape(char* s)
       continue;
     }
 
-    char* semi = strchr(s, ';');
+    int   len  = strcspn(s + 1, ";&");
+    char* semi = &s[len + 1];
 
-    if (semi == NULL)
+    if (*semi != ';')
       return false;
-
-    int len = semi - s - 1;
 
     if      ((len == 2) && (strncmp(s + 1, "lt", 2) == 0))    *out++ = '<';
     else if ((len == 2) && (strncmp(s + 1, "gt", 2) == 0))    *out++ = '>';
@@ -83,10 +93,11 @@ static bool unescape(char* s)
     else if ((len == 4) && (strncmp(s + 1, "apos", 4) == 0))  *out++ = '\'';
     else if ((len >= 2) && (s[1] == '#'))
     {
-      char* end;
-      long  cp = (s[2] == 'x') ? strtol(s + 3, &end, 16) : strtol(s + 2, &end, 10);
+      bool  hex    = (s[2] == 'x');
+      char* digits = hex ? s + 3 : s + 2;
+      long  cp     = strtol(digits, NULL, hex ? 16 : 10);
 
-      if ((end != semi) || (cp <= 0) || (cp > 0x10FFFF))
+      if ((digits == semi) || (digits + strspn(digits, hex ? "0123456789abcdefABCDEF" : "0123456789") != semi) || (isChar(cp) == false))
         return false;
 
       if (cp < 0x80)
@@ -124,19 +135,14 @@ static bool unescape(char* s)
 
 // -----------------------------------------------------------------------------
 //
-// childArray - the array of an element's children of a tag, made when it is not there
+// childArray - the array of an element's children of a tag, made when it is not there; the attribute, if it has one of that
+// name; NULL: out of memory
 //
 static CorNode* childArray(CorAlloc* kaP, CorNode* elementP, const char* tag)
 {
   CorNode* arrayP = corTreeLookup(elementP, tag);
 
-  if ((arrayP != NULL) && (arrayP->type == CorArray))
-    return arrayP;
-
-  if (arrayP != NULL)
-    return NULL;                                      // an attribute of the same name
-
-  if ((arrayP = corTreeArray(kaP, tag)) != NULL)
+  if ((arrayP == NULL) && ((arrayP = corTreeArray(kaP, tag)) != NULL))
     corTreeChildAdd(elementP, arrayP);
 
   return arrayP;
@@ -156,6 +162,9 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
   CorNode*    rootP = NULL;
   char*       p     = text;
 
+  if (strncmp(p, "\xEF\xBB\xBF", 3) == 0)             // a byte order mark
+    p += 3;
+
   while (*p != 0)
   {
     if (*p != '<')
@@ -171,7 +180,7 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
 
     if (strncmp(p, "<?", 2) == 0)
     {
-      char* end = strstr(p, "?>");
+      char* end = strstr(p + 2, "?>");
 
       if (end == NULL)
       {
@@ -184,7 +193,7 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
 
     if (strncmp(p, "<!--", 4) == 0)
     {
-      char* end = strstr(p, "-->");
+      char* end = strstr(p + 4, "-->");
 
       if (end == NULL)
       {
@@ -279,6 +288,8 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
     bool selfClosing = false;
     bool closed      = false;
 
+    p = end + 1;
+
     if (*end == '>')
       closed = true;
     else if (*end == '/')
@@ -292,11 +303,6 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
       closed      = true;
       p           = end + 2;
     }
-
-    if ((closed == true) && (selfClosing == false))
-      p = end + 1;
-    else if (closed == false)
-      p = end + 1;
 
     *end = 0;
 
@@ -372,13 +378,27 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
         return NULL;
       }
 
+      if ((isSpace(*p) == false) && (*p != '>') && (*p != '/'))
+      {
+        snprintf(why, whyLen, "element %s, attribute %s: no space after it", name, aName);
+        return NULL;
+      }
+
       if (corTreeLookup(elementP, aName) != NULL)
       {
         snprintf(why, whyLen, "element %s: attribute %s twice", name, aName);
         return NULL;
       }
 
-      corTreeChildAdd(elementP, corTreeString(kaP, aName, value));
+      CorNode* attributeP = corTreeString(kaP, aName, value);
+
+      if (attributeP == NULL)
+      {
+        snprintf(why, whyLen, "out of memory");
+        return NULL;
+      }
+
+      corTreeChildAdd(elementP, attributeP);
     }
 
     if (depth == 0)
@@ -388,6 +408,12 @@ CorNode* isoxmlParse(CorAlloc* kaP, char* text, char* why, int whyLen)
       CorNode* arrayP = childArray(kaP, elemV[depth - 1], name);
 
       if (arrayP == NULL)
+      {
+        snprintf(why, whyLen, "out of memory");
+        return NULL;
+      }
+
+      if (arrayP->type != CorArray)
       {
         snprintf(why, whyLen, "element %s: a child element and an attribute both named %s", nameV[depth - 1], name);
         return NULL;
@@ -505,6 +531,22 @@ static bool nameOk(const char* name)
 
 // -----------------------------------------------------------------------------
 //
+// floatText - the shortest decimal that is the double: 0.1, 0.30000000000000004
+//
+static void floatText(double f, char* buf, int size)
+{
+  for (int digits = 15; digits <= 17; digits++)
+  {
+    snprintf(buf, size, "%.*g", digits, f);
+    if (strtod(buf, NULL) == f)
+      break;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // isoxmlRender -
 //
 bool isoxmlRender(const char* tag, CorNode* objectP, char** bufP, int* lenP, int* sizeP, char* why, int whyLen)
@@ -532,7 +574,7 @@ bool isoxmlRender(const char* tag, CorNode* objectP, char** bufP, int* lenP, int
     {
     case CorString:   value = memberP->value.s;                                      break;
     case CorInt:      snprintf(num, sizeof(num), "%lld", memberP->value.i);  value = num;  break;
-    case CorFloat:    snprintf(num, sizeof(num), "%.15g", memberP->value.f);  value = num;  break;
+    case CorFloat:    floatText(memberP->value.f, num, sizeof(num));          value = num;  break;
     case CorBoolean:  value = memberP->value.b ? "1" : "0";                           break;   // ISOXML's booleans
     case CorArray:    children = true;                                                continue;
     case CorObject:   children = true;                                                continue;   // one child element: NGSI-LD compacts an array of one
@@ -547,12 +589,25 @@ bool isoxmlRender(const char* tag, CorNode* objectP, char** bufP, int* lenP, int
       return false;
     }
 
+    for (const char* s = value; *s != 0; s++)
+    {
+      if (isChar((unsigned char) *s) == false)        // a byte: UTF-8's are all 0x80 and up
+      {
+        snprintf(why, whyLen, "%s.%s: a control character, which XML has no way to write", tag, memberP->name);
+        return false;
+      }
+    }
+
     if (attrAppend(bufP, lenP, sizeP, memberP->name, value) == false)
       goto oom;
   }
 
   if (children == false)
-    return (isoxmlAppend(bufP, lenP, sizeP, "/>", 2) == true) ? true : (snprintf(why, whyLen, "out of memory"), false);
+  {
+    if (isoxmlAppend(bufP, lenP, sizeP, "/>", 2) == false)
+      goto oom;
+    return true;
+  }
 
   if (isoxmlAppend(bufP, lenP, sizeP, ">", 1) == false)
     goto oom;
